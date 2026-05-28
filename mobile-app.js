@@ -852,7 +852,7 @@ function checkReminderStatus() {
     if (reminderEnabled === 'true') {
         reminderCard.classList.add('active');
         reminderTitle.textContent = '✅ 睡前提醒已开启';
-        reminderDesc.textContent = '每晚21:00系统日历自动提醒（点击查看教程）';
+        reminderDesc.textContent = '每晚21:00系统日历自动提醒（点击关闭）';
     } else {
         reminderCard.classList.remove('active');
         reminderTitle.textContent = '🌙 开启睡前提醒';
@@ -865,12 +865,22 @@ function toggleReminder() {
     const reminderEnabled = localStorage.getItem('bedtime_reminder_enabled');
 
     if (reminderEnabled === 'true') {
-        // 已开启 → 显示教程和选项
-        openReminderGuide();
+        // 已开启 → 直接关闭
+        removeCalendarReminder();
+        localStorage.setItem('bedtime_reminder_enabled', 'false');
+        showToast('睡前提醒已关闭（请手动删除日历中的旧事件）');
     } else {
         // 未开启 → 下载 ICS 文件
         addCalendarReminder();
     }
+}
+
+// 从引导弹窗中关闭提醒
+function disableReminderFromGuide() {
+    removeCalendarReminder();
+    localStorage.setItem('bedtime_reminder_enabled', 'false');
+    closeReminderGuide();
+    showToast('睡前提醒已关闭（请手动删除日历中的旧事件）');
 }
 
 // 添加日历提醒 - 生成带 RRULE 的重复事件
