@@ -130,9 +130,9 @@ const UserAuth = {
             if (!response.ok) {
                 const error = await response.json();
                 if (response.status === 409 || (error && error.code === '23505')) {
-                    return { success: false, message: '注册失败，请重试' };
+                    return { success: false, message: '该用户名已被注册，请换一个' };
                 }
-                return { success: false, message: '注册失败，请重试' };
+                return { success: false, message: '注册失败，请检查网络后重试' };
             }
 
             // 自动登录

@@ -1,0 +1,31 @@
+name: Supabase Keep-Alive
+
+# 免费版 Supabase 项目若 7 天没有任何 API 请求会被自动暂停，
+# 这个工作流每天 ping 一次，保持项目活跃，避免数据"看起来消失"。
+
+on:
+  schedule:
+    # 每天 UTC 00:00 运行一次
+    - cron: '0 0 * * *'
+  workflow_dispatch:
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Supabase to keep project active
+        run: |
+          code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 30 \
+            "https://tvyllbbgcvgrqayzgkls.supabase.co/rest/v1/logs?select=id&limit=1" \
+            -H "apikey: $SUPABASE_KEY" \
+            -H "Authorization: Bearer $SUPABASE_KEY")
+          echo "Supabase HTTP 响应码: $code"
+          # 只要请求到达 Supabase 就算活跃（4xx 也说明项目在线）
+          # 5xx 通常表示项目被暂停，让任务失败以便在 Actions 里看到提醒
+          if [ "$code" -ge 500 ]; then
+            echo "::warning::Supabase 返回 $code，项目可能被暂停，请到后台恢复"
+            exit 1
+          fi
+        env:
+          # publishable key：公开 key，本就随前端代码分发，非机密
+          SUPABASE_KEY: sb_publishable_Dfru_g7NRn9pcbD2RymuTQ_ZlFoM81_

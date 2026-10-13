@@ -506,6 +506,19 @@
 
     <!-- 底部导航栏 -->
     <div class="tab-bar">
+        <button class="tab-item active" onclick="switchTab('add')">
+            <span class="tab-icon">✏️</span>
+            <span>记录</span>
+        </button>
+        <button class="tab-item" onclick="switchTab('list')">
+            <span class="tab-icon">📋</span>
+            <span>查看</span>
+        </button>
+        <button class="tab-item" onclick="switchTab('stats')">
+            <span class="tab-icon">📊</span>
+            <span>统计</span>
+        </button>
+    </div>
 
     <!-- 睡前提醒操作引导弹窗 -->
     <div id="reminder-guide-overlay" class="guide-overlay hidden" onclick="closeReminderGuide(event)">
@@ -547,19 +560,6 @@
                 🔕 关闭睡前提醒
             </button>
         </div>
-    </div>
-        <button class="tab-item active" onclick="switchTab('add')">
-            <span class="tab-icon">✏️</span>
-            <span>记录</span>
-        </button>
-        <button class="tab-item" onclick="switchTab('list')">
-            <span class="tab-icon">📋</span>
-            <span>查看</span>
-        </button>
-        <button class="tab-item" onclick="switchTab('stats')">
-            <span class="tab-icon">📊</span>
-            <span>统计</span>
-        </button>
     </div>
 
     <script src="mobile-app.js"></script>

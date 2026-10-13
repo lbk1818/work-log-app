@@ -1,12 +1,72 @@
-// 数据存储 - 支持多用户 Supabase 云端存储
+// 数据存储 - 支持多用户 Supabase 云端存储 + 本地兜底
 const Storage = {
     localCache: [],
     isInitialized: false,
 
-    // 初始化：加载用户数据
+    // 获取当前用户的 localStorage key
+    _getLocalKey() {
+        const userId = UserAuth.getUserId();
+        return userId ? `worklog_data_${userId}` : null;
+    },
+
+    // 写入本地存储
+    _saveToLocal() {
+        const key = this._getLocalKey();
+        if (!key) return;
+        try {
+            localStorage.setItem(key, JSON.stringify(this.localCache));
+        } catch (e) {
+            console.error('本地存储写入失败:', e);
+        }
+    },
+
+    // 读取本地存储
+    _loadFromLocal() {
+        const key = this._getLocalKey();
+        if (!key) return [];
+        try {
+            const data = localStorage.getItem(key);
+            return data ? JSON.parse(data) : [];
+        } catch (e) {
+            console.error('本地存储读取失败:', e);
+            return [];
+        }
+    },
+
+    // 迁移旧版（Cloudflare D1 时代）本地缓存到当前用户存储，只执行一次
+    _migrateLegacyData() {
+        const key = this._getLocalKey();
+        if (!key) return;
+        try {
+            const legacy = localStorage.getItem('mobile_work_logs');
+            if (!legacy) return;
+            const legacyLogs = JSON.parse(legacy);
+            if (!Array.isArray(legacyLogs) || legacyLogs.length === 0) {
+                localStorage.removeItem('mobile_work_logs');
+                return;
+            }
+            const existing = this._loadFromLocal();
+            const existingIds = new Set(existing.map(l => l.id));
+            const merged = existing.concat(legacyLogs.filter(l => !existingIds.has(l.id)));
+            localStorage.setItem(key, JSON.stringify(merged));
+            localStorage.removeItem('mobile_work_logs');
+            console.log('已迁移旧版本地数据，数量:', legacyLogs.length);
+        } catch (e) {
+            console.error('迁移旧版数据失败:', e);
+        }
+    },
+
+    // 带超时的 fetch，避免云端不可用时长时间卡住
+    _fetchWithTimeout(url, options, timeoutMs = 8000) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        return fetch(url, { ...options, signal: controller.signal })
+            .finally(() => clearTimeout(timer));
+    },
+
+    // 初始化：加载用户数据（云端优先，本地兜底）
     async init() {
         try {
-            // 如果没有登录，不加载数据
             if (!UserAuth.isLoggedIn()) {
                 this.localCache = [];
                 this.isInitialized = true;
@@ -14,37 +74,57 @@ const Storage = {
             }
 
             const userId = UserAuth.getUserId();
-            
-            // 从 Supabase 获取数据
-            const response = await fetch(`${SUPABASE_CONFIG.url}/rest/v1/logs?user_id=eq.${userId}&order=date.desc,created_at.desc`, {
-                headers: {
-                    'apikey': SUPABASE_CONFIG.key,
-                    'Authorization': `Bearer ${SUPABASE_CONFIG.key}`
+            this._migrateLegacyData();
+            const localLogs = this._loadFromLocal();
+            let cloudLogs = null;
+
+            // 尝试从云端加载
+            try {
+                const response = await this._fetchWithTimeout(`${SUPABASE_CONFIG.url}/rest/v1/logs?user_id=eq.${userId}&order=date.desc,created_at.desc`, {
+                    headers: {
+                        'apikey': SUPABASE_CONFIG.key,
+                        'Authorization': `Bearer ${SUPABASE_CONFIG.key}`
+                    }
+                });
+
+                if (response.ok) {
+                    const logs = await response.json();
+                    if (Array.isArray(logs)) {
+                        cloudLogs = logs.map(log => ({
+                            id: log.id,
+                            date: log.date,
+                            mainWork: log.main_work || '',
+                            thoughts: log.thoughts || '',
+                            problems: log.problems || '',
+                            createdAt: new Date(log.created_at).getTime()
+                        }));
+                        console.log('从云端加载完成，数据量:', cloudLogs.length);
+                    }
                 }
-            });
-            
-            const logs = await response.json();
-            
-            if (logs && Array.isArray(logs)) {
-                this.localCache = logs.map(log => ({
-                    id: log.id,
-                    date: log.date,
-                    mainWork: log.main_work || '',
-                    thoughts: log.thoughts || '',
-                    problems: log.problems || '',
-                    createdAt: new Date(log.created_at).getTime()
-                }));
-                this.isInitialized = true;
-                console.log('初始化完成，用户数据量:', this.localCache.length);
-                return true;
-            } else {
-                this.localCache = [];
-                this.isInitialized = true;
-                return false;
+            } catch (cloudError) {
+                console.warn('云端加载失败:', cloudError.message);
             }
+
+            if (cloudLogs !== null) {
+                // 合并云端与本地：云端为准，本地独有（离线/未同步）的记录保留
+                const cloudIds = new Set(cloudLogs.map(l => l.id));
+                const localOnly = localLogs.filter(l => !cloudIds.has(l.id));
+                this.localCache = cloudLogs.concat(localOnly);
+                this._saveToLocal();
+
+                // 将本地独有记录补传到云端（后台进行，不阻塞界面，失败不丢本地数据）
+                localOnly.forEach(log => { this._syncOne('POST', log); });
+            } else {
+                // 云端不可用，使用本地数据
+                this.localCache = localLogs;
+                console.log('从本地存储加载，数据量:', this.localCache.length);
+            }
+
+            this.isInitialized = true;
+            return true;
         } catch (error) {
             console.error('初始化失败:', error);
-            this.localCache = [];
+            this.localCache = this._loadFromLocal();
             this.isInitialized = true;
             return false;
         }
@@ -54,65 +134,82 @@ const Storage = {
         return this.localCache;
     },
 
-    // 保存到 Supabase（逐条更新，避免数据丢失）
-    async saveToSupabase() {
-        if (!UserAuth.isLoggedIn()) return;
-        
+    // 将本地缓存对象转为云端格式
+    _toCloudFormat(log) {
         const userId = UserAuth.getUserId();
-        
-        try {
-            // 逐条插入或更新日志（使用 upsert）
-            if (this.localCache.length > 0) {
-                const logsData = this.localCache.map(log => ({
-                    id: log.id,
-                    user_id: userId,
-                    date: log.date,
-                    main_work: log.mainWork || '',
-                    thoughts: log.thoughts || '',
-                    problems: log.problems || '',
-                    created_at: new Date(log.createdAt).toISOString(),
-                    updated_at: log.updatedAt ? new Date(log.updatedAt).toISOString() : new Date().toISOString()
-                }));
-                
-                // 使用 upsert 模式：存在则更新，不存在则插入
-                await fetch(`${SUPABASE_CONFIG.url}/rest/v1/logs`, {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'apikey': SUPABASE_CONFIG.key,
-                        'Authorization': `Bearer ${SUPABASE_CONFIG.key}`,
-                        'Prefer': 'resolution=merge-duplicates'  // upsert 模式
-                    },
-                    body: JSON.stringify(logsData)
-                });
+        return {
+            id: log.id,
+            user_id: userId,
+            date: log.date,
+            main_work: log.mainWork || '',
+            thoughts: log.thoughts || '',
+            problems: log.problems || '',
+            created_at: new Date(log.createdAt).toISOString(),
+            updated_at: new Date().toISOString()
+        };
+    },
+
+    // 单条同步到云端，返回 { success, error }
+    async _syncOne(method, log) {
+        if (!UserAuth.isLoggedIn()) return { success: false, error: '未登录' };
+
+        const url = method === 'PATCH' || method === 'DELETE'
+            ? `${SUPABASE_CONFIG.url}/rest/v1/logs?id=eq.${log.id}`
+            : `${SUPABASE_CONFIG.url}/rest/v1/logs`;
+
+        const options = {
+            method: method,
+            headers: {
+                'Content-Type': 'application/json',
+                'apikey': SUPABASE_CONFIG.key,
+                'Authorization': `Bearer ${SUPABASE_CONFIG.key}`
             }
+        };
+        if (method !== 'DELETE') {
+            options.headers['Prefer'] = 'return=minimal';
+            options.body = JSON.stringify(this._toCloudFormat(log));
+        }
+
+        try {
+            const response = await this._fetchWithTimeout(url, options);
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            return { success: true };
         } catch (error) {
-            console.error('保存到 Supabase 失败:', error);
+            console.error('云端同步失败:', error);
+            return { success: false, error: '云端同步失败，数据已保存在本地' };
         }
     },
 
     async saveLog(log) {
         this.localCache.unshift(log);
-        await this.saveToSupabase();
+        this._saveToLocal();
+        return await this._syncOne('POST', log);
     },
 
     async updateLog(updatedLog) {
         const index = this.localCache.findIndex(log => log.id === updatedLog.id);
         if (index !== -1) {
             this.localCache[index] = updatedLog;
-            await this.saveToSupabase();
+            this._saveToLocal();
+            return await this._syncOne('PATCH', updatedLog);
         }
+        return { success: false, error: '日志不存在' };
     },
 
     async deleteLog(id) {
+        const log = this.localCache.find(l => l.id === id);
         this.localCache = this.localCache.filter(log => log.id !== id);
-        await this.saveToSupabase();
+        this._saveToLocal();
+        if (log) {
+            return await this._syncOne('DELETE', log);
+        }
+        return { success: true };
     },
 
-    // 从 Supabase 刷新数据
+    // 从云端刷新数据
     async refreshFromCloud() {
         if (!UserAuth.isLoggedIn()) return;
-        
+
         await this.init();
         console.log('刷新成功，数据量:', this.localCache.length);
     }
@@ -124,7 +221,9 @@ function generateId() {
 }
 
 function formatDate(dateStr) {
-    const date = new Date(dateStr);
+    // 手动拆分避免 Safari 把 YYYY-MM-DD 按 UTC 解析导致时区偏移
+    const parts = dateStr.split('-');
+    const date = new Date(+parts[0], parts[1] - 1, +parts[2]);
     const weekdays = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
     return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日 ${weekdays[date.getDay()]}`;
 }
@@ -192,22 +291,22 @@ function switchTab(page) {
 }
 
 // 保存日志
-function saveLog() {
-    const logDate = document.getElementById('log-date').value; // 使用选择的日期
+async function saveLog() {
+    const logDate = document.getElementById('log-date').value;
     const mainWork = document.getElementById('main-work').value.trim();
     const thoughts = document.getElementById('thoughts').value.trim();
     const problems = document.getElementById('problems').value.trim();
-    
+
     if (!logDate) {
         showToast('⚠️ 请选择日志日期');
         return;
     }
-    
+
     if (!mainWork && !thoughts && !problems) {
         showToast('⚠️ 请至少填写一项内容');
         return;
     }
-    
+
     if (editingLogId) {
         // 编辑模式：更新现有日志
         const originalLog = Storage.getLogs().find(l => l.id === editingLogId);
@@ -220,11 +319,15 @@ function saveLog() {
             createdAt: originalLog ? originalLog.createdAt : Date.now(),
             updatedAt: Date.now()
         };
-        
-        Storage.updateLog(updatedLog);
-        showToast('✅ 日志已更新');
+
+        const result = await Storage.updateLog(updatedLog);
+        if (result.success) {
+            showToast('✅ 日志已更新');
+        } else {
+            showToast('⚠️ ' + (result.error || '更新失败'));
+        }
         editingLogId = null;
-        
+
         // 重置表单标题和按钮
         document.querySelector('#add-page .card h3').textContent = '✏️ 添加工作日志';
         document.querySelector('#add-page .btn-primary').textContent = '💾 保存日志';
@@ -238,13 +341,17 @@ function saveLog() {
             problems: problems,
             createdAt: Date.now()
         };
-        
-        Storage.saveLog(newLog);
-        showToast('✅ 日志已保存');
+
+        const result = await Storage.saveLog(newLog);
+        if (result.success) {
+            showToast('✅ 日志已保存');
+        } else {
+            showToast('⚠️ ' + (result.error || '保存失败'));
+        }
     }
-    
+
     clearForm();
-    
+
     // 自动切换到查看页面
     setTimeout(() => {
         document.querySelectorAll('.tab-item')[1].click();
@@ -281,10 +388,8 @@ function clearForm() {
 
 // 渲染日志列表
 function renderLogs() {
-    const logs = Storage.getLogs();
-    
-    // 按日期降序排序（最新的在前）
-    logs.sort((a, b) => new Date(b.date) - new Date(a.date));
+    // 按日期降序排序（最新的在前），slice 避免污染缓存
+    const logs = Storage.getLogs().slice().sort((a, b) => new Date(b.date) - new Date(a.date));
     
     const logListDiv = document.getElementById('log-list');
     
@@ -337,12 +442,16 @@ function escapeHtml(text) {
 }
 
 // 删除日志
-function deleteLog(id) {
+async function deleteLog(id) {
     if (confirm('确定要删除这条日志吗？')) {
-        Storage.deleteLog(id);
+        const result = await Storage.deleteLog(id);
         renderLogs();
         renderStats();
-        showToast('🗑️ 日志已删除');
+        if (result.success) {
+            showToast('🗑️ 日志已删除');
+        } else {
+            showToast('⚠️ ' + (result.error || '删除失败'));
+        }
     }
 }
 
