@@ -64,7 +64,7 @@ const Storage = {
             .finally(() => clearTimeout(timer));
     },
 
-    // 初始化：加载用户数据（云端优先，本地兜底）
+    // 初始化：立即用本地数据渲染，云端在后台同步，不阻塞启动
     async init() {
         try {
             if (!UserAuth.isLoggedIn()) {
@@ -73,54 +73,12 @@ const Storage = {
                 return false;
             }
 
-            const userId = UserAuth.getUserId();
             this._migrateLegacyData();
-            const localLogs = this._loadFromLocal();
-            let cloudLogs = null;
-
-            // 尝试从云端加载
-            try {
-                const response = await this._fetchWithTimeout(`${SUPABASE_CONFIG.url}/rest/v1/logs?user_id=eq.${userId}&order=date.desc,created_at.desc`, {
-                    headers: {
-                        'apikey': SUPABASE_CONFIG.key,
-                        'Authorization': `Bearer ${SUPABASE_CONFIG.key}`
-                    }
-                });
-
-                if (response.ok) {
-                    const logs = await response.json();
-                    if (Array.isArray(logs)) {
-                        cloudLogs = logs.map(log => ({
-                            id: log.id,
-                            date: log.date,
-                            mainWork: log.main_work || '',
-                            thoughts: log.thoughts || '',
-                            problems: log.problems || '',
-                            createdAt: new Date(log.created_at).getTime()
-                        }));
-                        console.log('从云端加载完成，数据量:', cloudLogs.length);
-                    }
-                }
-            } catch (cloudError) {
-                console.warn('云端加载失败:', cloudError.message);
-            }
-
-            if (cloudLogs !== null) {
-                // 合并云端与本地：云端为准，本地独有（离线/未同步）的记录保留
-                const cloudIds = new Set(cloudLogs.map(l => l.id));
-                const localOnly = localLogs.filter(l => !cloudIds.has(l.id));
-                this.localCache = cloudLogs.concat(localOnly);
-                this._saveToLocal();
-
-                // 将本地独有记录补传到云端（后台进行，不阻塞界面，失败不丢本地数据）
-                localOnly.forEach(log => { this._syncOne('POST', log); });
-            } else {
-                // 云端不可用，使用本地数据
-                this.localCache = localLogs;
-                console.log('从本地存储加载，数据量:', this.localCache.length);
-            }
-
+            this.localCache = this._loadFromLocal();
             this.isInitialized = true;
+
+            // 云端同步放到后台，完成后自动刷新列表/统计
+            this._syncFromCloud();
             return true;
         } catch (error) {
             console.error('初始化失败:', error);
@@ -128,6 +86,55 @@ const Storage = {
             this.isInitialized = true;
             return false;
         }
+    },
+
+    // 从云端拉取并合并到本地，完成后刷新界面（后台运行，不阻塞启动）
+    async _syncFromCloud() {
+        if (!UserAuth.isLoggedIn()) return;
+
+        const userId = UserAuth.getUserId();
+        let cloudLogs = null;
+
+        try {
+            const response = await this._fetchWithTimeout(`${SUPABASE_CONFIG.url}/rest/v1/logs?user_id=eq.${userId}&order=date.desc,created_at.desc`, {
+                headers: {
+                    'apikey': SUPABASE_CONFIG.key,
+                    'Authorization': `Bearer ${SUPABASE_CONFIG.key}`
+                }
+            });
+
+            if (response.ok) {
+                const logs = await response.json();
+                if (Array.isArray(logs)) {
+                    cloudLogs = logs.map(log => ({
+                        id: log.id,
+                        date: log.date,
+                        mainWork: log.main_work || '',
+                        thoughts: log.thoughts || '',
+                        problems: log.problems || '',
+                        createdAt: new Date(log.created_at).getTime()
+                    }));
+                    console.log('从云端加载完成，数据量:', cloudLogs.length);
+                }
+            }
+        } catch (cloudError) {
+            console.warn('云端加载失败:', cloudError.message);
+        }
+
+        if (cloudLogs !== null) {
+            // 合并云端与本地：云端为准，本地独有（离线/未同步）的记录保留
+            const cloudIds = new Set(cloudLogs.map(l => l.id));
+            const localOnly = this.localCache.filter(l => !cloudIds.has(l.id));
+            this.localCache = cloudLogs.concat(localOnly);
+            this._saveToLocal();
+
+            // 将本地独有记录补传到云端（失败不丢本地数据）
+            localOnly.forEach(log => { this._syncOne('POST', log); });
+        }
+
+        // 云端同步完成后刷新界面
+        if (typeof renderLogs === 'function') renderLogs();
+        if (typeof renderStats === 'function') renderStats();
     },
 
     getLogs() {
@@ -210,7 +217,7 @@ const Storage = {
     async refreshFromCloud() {
         if (!UserAuth.isLoggedIn()) return;
 
-        await this.init();
+        await this._syncFromCloud();
         console.log('刷新成功，数据量:', this.localCache.length);
     }
 };
